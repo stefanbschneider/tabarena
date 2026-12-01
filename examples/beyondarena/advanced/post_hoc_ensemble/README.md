@@ -27,6 +27,10 @@ Everything below was run on the 26 methods of the BeyondArena roster on the `cor
 5. Whether two TFMs come from the same family or from different ones makes no measurable
    difference to the gain once the strength of the added model is accounted for. What decides the
    gain is how strong the added model is.
+6. At equal compute, a second strong TFM beats more members of the same TFM. On tiny and small
+   tables, TabPFN-3.5 gains 0.4% from doubling its ensemble from 8 to 16 members. Averaging its 8
+   members with Kumo-Tabular or Seldon instead lowers the error by a further 4.0 to 4.5%, and those
+   partners predict faster than 8 TabPFN-3.5 members. A weak partner makes the average worse.
 
 ## What the TabArena paper does, and what is assumed here
 
@@ -78,8 +82,27 @@ python -P examples/beyondarena/advanced/post_hoc_ensemble/run_tfm_ensembling_stu
 python -P examples/beyondarena/advanced/post_hoc_ensemble/run_make_figures.py --results examples/beyondarena/advanced/post_hoc_ensemble/results
 ```
 
+Step 4 needs the `data-foundry` and `preprocessing` extras, `tabpfn-client` and a Prior Labs API key
+in `TABPFN_TOKEN`. It spends 420 API calls (4.2M tokens):
+
+```bash
+uv pip install --prerelease=allow -e "./packages/tabarena[data-foundry,preprocessing]" tabpfn-client
+```
+
+```bash
+python -P examples/beyondarena/advanced/post_hoc_ensemble/run_tabpfn_members.py capture --capture ~/tabpfn_capture --root ~/beyond_slim
+```
+
+```bash
+python -P examples/beyondarena/advanced/post_hoc_ensemble/run_tabpfn_members.py run --capture ~/tabpfn_capture --root ~/beyond_slim
+```
+
+```bash
+python -P examples/beyondarena/advanced/post_hoc_ensemble/run_within_vs_across_tfm.py --root ~/beyond_slim --output examples/beyondarena/advanced/post_hoc_ensemble/results/within_vs_across
+```
+
 On 4 cores the extraction took about 20 minutes (71 GB streamed, 4.4 GB kept), the ensemble 4
-minutes and the TFM study 12 minutes. The tables in `results/` and the figures in `figures/` are
+minutes and the TFM study 12 minutes. Step 4 took about 20 minutes to capture and 35 minutes of API calls. The tables in `results/` and the figures in `figures/` are
 the output of these commands; the per-split tables are not committed.
 
 ## Step 1: get the predictions
@@ -352,6 +375,9 @@ Limits:
 
 ### A follow-up that settles the within-TFM question with little compute
 
+Step 4 below runs a version of this through the hosted TabPFN API.
+
+
 The missing piece is the per-member predictions. A targeted rerun would provide them:
 
 1. Take four or five TFMs with a member count in their wrapper (TabPFN-3.5, TabICLv2, LimiX-2,
@@ -376,34 +402,99 @@ predictions in future BeyondArena runs would make the comparison free.
 | `run_build_ensemble.py` | step 2: ensembles, checks, leaderboards |
 | `run_tfm_ensembling_study.py` | step 3 |
 | `run_make_figures.py` | figures |
-| `tabpfn_api_model.py`, `run_tabpfn_members.py`, `run_within_vs_across_tfm.py` | step 5, pending: the equal-budget follow-up through the hosted TabPFN API (see below) |
+| `tabpfn_api_model.py`, `run_tabpfn_members.py`, `run_within_vs_across_tfm.py` | step 4: the equal-budget comparison through the hosted TabPFN API |
 | `results/`, `figures/` | committed outputs |
 
-## Pending: the equal-budget follow-up
+## Step 4: more members of one TFM, or a second TFM, at equal compute?
 
-This step answers whether ensembling within a TFM or across TFMs is better at equal compute, which
-the stored predictions cannot (they hold each TFM's internal ensemble only after averaging). It
-uses the hosted Prior Labs API, whose TabPFN-3.5 takes the ensemble size as `n_estimators`.
+The stored predictions hold each TFM's internal ensemble only after averaging, so step 3 could not
+compare "more members of the same TFM" with "a second TFM" at equal compute. This step fills that
+gap for TabPFN-3.5, using the hosted Prior Labs API, which takes the ensemble size as
+`n_estimators`.
 
-- `tabpfn_api_model.py`: TabPFN-3.5 through the API as a TabArena model. Run inside the pipeline,
-  it reproduces the stored predictions: the labels match exactly, and the test predictions differ
-  by at most 0.0006 on blood_transfusion and 0.04 on 9 more datasets. `TabPFN35CaptureModel`
-  records the final model's preprocessed tables instead of calling the API.
-- `run_tabpfn_members.py`: `capture` stores those tables for split 0 of the 84 tiny and small
-  datasets without text columns (no API calls), `estimate` prices the planned calls with the API's
-  free estimate, `run` requests the test predictions of TabPFN-3.5 at 1, 2, 4 and 16 members
-  (8 members are stored; they are also requested on 10 datasets as a check).
-- `run_within_vs_across_tfm.py`: the error against ensemble size, and 16 members against 8 members
-  plus a TFM of another family, all equal-weight averages, paired per dataset. The partner's predict time relative to 8 TabPFN-3.5 members is reported per row.
+### Design
 
-Cost: a predict call costs 10,000 tokens up to 16 members (about 22,000 at 32) and a key gets 5M
-tokens a month, so the design makes one call per dataset and size: 346 calls, 3.6M tokens by the
-API's estimate. A first attempt that ran every inner fold
-(about 27,000 calls) used up the November quota; the run is scheduled for December 1, when the
-quota resets. Results will be added here.
+- Tasks: split 0 of the 84 BeyondArena datasets with at most 10k training rows and no text
+  columns, the tables the API handles cheaply.
+- TabPFN-3.5 test predictions at 1, 2, 4 and 8 members, plus a second 8-member run with another
+  seed. The API accepts at most 8 members, so 16 members are the average of the two 8-member runs.
+- The inputs are the exact tables the stored run predicted: `TabPFN35CaptureModel` records the final
+  (refit) model's preprocessed training and test tables inside the TabArena pipeline, without API
+  calls. The pipeline predicts test rows in a fixed shuffled order and restores the order
+  afterwards; the capture restores it the same way.
+- Partners: the 13 TFMs outside the TabPFN family, at their stored default size.
+- All ensembles are equal-weight averages: this design requests no validation predictions, so no
+  choice uses test labels. Comparisons are paired per dataset, as in step 3, with Holm-adjusted
+  Wilcoxon tests over the 13 partners.
+- Cost: 420 API calls, 4.2M of the key's 5M monthly tokens. A call costs 10,000 tokens whatever the
+  table size up to 16 members, so the design makes one call per dataset and size.
 
-Equal-weight averages only: this design requests no validation predictions, so weights fitted on
-validation are not part of it.
+Check: the API's 8-member predictions reproduce the stored TA-TabPFN-3.5 run, which ran locally
+on a GPU. Over the 84 datasets the test errors differ by 0.0% in the median and +0.05% on average,
+by more than 1% on 10 datasets and never by more than 5%
+(`results/within_vs_across/check_api_8_members_vs_stored.csv`).
+
+### Saturation: TabPFN-3.5's error against its ensemble size
+
+Error relative to 8 members (the default), mean over datasets:
+
+| Members | Mean error change vs 8 | 95% interval | Datasets better than 8 | p |
+| --- | --- | --- | --- | --- |
+| 1 | +2.4% | +0.3% to +5.3% | 36% | 0.02 |
+| 2 | +1.0% | -0.1% to +2.2% | 33% | 0.03 |
+| 4 | +0.3% | -1.4% to +2.2% | 41% | 0.18 |
+| 16 | -0.4% | -0.9% to 0.0% | 70% | 0.001 |
+
+The internal ensemble saturates around the default: going from 8 to 16 members lowers the error by
+0.4% on average (0.17% in the median), consistently but by little.
+
+### Equal budget: 16 members of TabPFN-3.5, or 8 members plus another TFM
+
+Each row compares the equal-weight average of TabPFN-3.5 (8 members) and a partner with
+TabPFN-3.5 at 16 members. The last column is the partner's predict time relative to 8 TabPFN-3.5
+members (median over datasets, both timed on the benchmark's GPUs), so a value below 1 means the
+pair costs less than 16 members.
+
+| Partner | Error change vs 16 members | 95% interval | Datasets better | p (Holm) | Partner predict time vs TabPFN-3.5 x8 |
+| --- | --- | --- | --- | --- | --- |
+| Kumo-Tabular | -4.5% | -7.7% to -2.0% | 79% | < 0.001 | 0.55 |
+| LimiX-2 | -4.3% | -7.6% to -1.8% | 73% | < 0.001 | 17.2 |
+| Seldon | -4.0% | -7.3% to -1.5% | 70% | 0.002 | 0.28 |
+| TabFM | -4.0% | -7.2% to -1.5% | 64% | 0.02 | 8.9 |
+| Kumo-Tabular-Medium | -3.2% | -6.1% to -0.9% | 76% | < 0.001 | 0.39 |
+| EXAONE-Tabular | -2.1% | -4.6% to +0.0% | 51% | 1.0 | 0.97 |
+| Kumo-Tabular-Small | -1.6% | -3.9% to +0.2% | 61% | 0.38 | 0.28 |
+| Seldon-Mini | -0.8% | -3.4% to +2.0% | 49% | 1.0 | 0.13 |
+| Causilo | -0.3% | -3.0% to +2.2% | 54% | 1.0 | 0.21 |
+| TabICLv2 | +0.8% | -2.2% to +4.2% | 37% | 0.11 | 2.9 |
+| TabDPT-1.3 | +1.8% | -1.3% to +5.3% | 36% | 0.03 | 0.60 |
+| TabSwift | +6.0% | +2.2% to +10.6% | 30% | < 0.001 | 0.13 |
+| TabDPT | +6.5% | +3.1% to +10.6% | 23% | < 0.001 | 5.6 |
+
+(Error change: negative means the pair has the lower error. Full table:
+`results/within_vs_across/equal_budget_more_members_vs_partner.csv`.)
+
+### Answer
+
+At equal or lower compute, a second strong TFM from another family beats more members of the same
+TFM by a wide margin. Doubling TabPFN-3.5 from 8 to 16 members lowers the error by 0.4%. Spending
+that budget on Kumo-Tabular or Seldon instead lowers it by 4.0 to 4.5% relative to 16 members, and
+those partners predict in a quarter to half of TabPFN-3.5's time. The partner has to be strong,
+though: an equal-weight average with a weaker TFM (TabSwift, TabDPT) is worse than TabPFN-3.5 alone.
+This matches step 3, where the gain of a pair depended on how strong the added model was and not
+on its family.
+
+Limits:
+
+- One TFM. Other models' internal ensembles may saturate later.
+- Tiny and small datasets, split 0 only, no text columns. On these tables TFMs are strongest, so the
+  partners are strong too.
+- Equal-weight averages only. Weights fitted on validation would protect against weak partners,
+  but need validation predictions this design does not request.
+- 16 members are two seeded 8-member runs, averaged after the API's own averaging. A single
+  16-member run, which the API refuses, could differ slightly.
+- The best partners were identified among 13 compared on test results. The Holm adjustment covers
+  the testing, but the size of the top gain is somewhat optimistic for a partner chosen this way.
 
 ## Not done
 

@@ -1,8 +1,9 @@
-"""Step 5: at equal compute, more TabPFN-3.5 members or a second foundation model?
+"""Step 4: at equal compute, more TabPFN-3.5 members or a second foundation model?
 
-Reads the test predictions of TabPFN-3.5 at 1, 2, 4 and 16 members written by
-``run_tabpfn_members.py`` (split 0 of the tiny and small datasets), the stored 8-member TabPFN-3.5
-predictions and the stored predictions of the other TFMs. All ensembles are equal-weight averages,
+Reads the test predictions of TabPFN-3.5 at 1, 2, 4 and 8 members and of a second 8-member run
+with another seed, written by ``run_tabpfn_members.py`` (split 0 of the tiny and small datasets),
+and the stored predictions of the other TFMs. 16 members are the average of the two 8-member runs
+(the API accepts at most 8). All ensembles are equal-weight averages,
 so no choice uses test information, and every comparison is paired per dataset:
 
 1. Saturation: the error at ``k`` members against 8 members (TabPFN-3.5's default).
@@ -50,8 +51,10 @@ def _test(root: Path, method: str, dataset: str) -> np.ndarray | None:
 def run_dataset(root: Path, dataset: str, info: pd.Series) -> list[dict]:
     with np.load(root / "labels" / dataset / "0.npz") as labels:
         y = labels["y_test"]
-    tabpfn = {k: _test(root, f"{API}-n{k}", dataset) for k in SIZES if k != 8}
-    tabpfn[8] = _test(root, STORED_TABPFN, dataset)
+    tabpfn = {k: _test(root, f"{API}-n{k}", dataset) for k in (1, 2, 4, 8)}
+    second = _test(root, f"{API}-n8-s1", dataset)
+    tabpfn[16] = None if tabpfn[8] is None or second is None else (tabpfn[8] + second) / 2
+    stored8 = _test(root, STORED_TABPFN, dataset)
     rows = []
 
     def add(arm: str, members: int, pred: np.ndarray, partner: str | None = None) -> None:
@@ -66,17 +69,16 @@ def run_dataset(root: Path, dataset: str, info: pd.Series) -> list[dict]:
         if other is None:
             continue
         add("TabPFN-3.5 + partner", 8, (tabpfn[8] + other) / 2, partner)
-    # Check: the API's own 8-member predictions against the stored ones, where requested.
-    api8 = _test(root, f"{API}-n8", dataset)
-    if api8 is not None:
+    # Check: the API's 8-member predictions against the stored (local GPU) run.
+    if tabpfn[8] is not None and stored8 is not None:
         rows.append(
             {
                 "dataset": dataset,
-                "arm": "check: API 8 members",
+                "arm": "check: stored 8 members",
                 "members": 8,
                 "partner": None,
-                "error": _error(info["metric"], info["problem_type"], y, api8),
-                "max_abs_diff_to_stored": float(np.abs(api8 - tabpfn[8]).max()),
+                "error": _error(info["metric"], info["problem_type"], y, stored8),
+                "max_abs_diff_to_stored": float(np.abs(tabpfn[8] - stored8).max()),
             }
         )
     return rows
@@ -93,15 +95,19 @@ def main() -> None:
 
     members = SlimStore(root).members
     members = members[(members["role"] == ROLE_TUNED) & (members["fold"] == 0)]
-    have = [p.name for p in (root / "preds" / f"{API}-n16").iterdir() if p.is_dir()]
-    datasets = sorted(d for d in have if all(_test(root, f"{API}-n{k}", d) is not None for k in SIZES if k != 8))
+    have = [p.name for p in (root / "preds" / f"{API}-n8-s1").iterdir() if p.is_dir()]
+    needed = [f"{API}-n{k}" for k in (1, 2, 4, 8)] + [f"{API}-n8-s1"]
+    datasets = sorted(d for d in have if all(_test(root, m, d) is not None for m in needed))
     print(f"{len(datasets)} datasets with every ensemble size")
     info = members.drop_duplicates("dataset").set_index("dataset")[["metric", "problem_type"]]
 
     table = pd.DataFrame([row for d in datasets for row in run_dataset(root, d, info.loc[d])])
     table.to_parquet(output / "arms_per_dataset.parquet")
     if "max_abs_diff_to_stored" in table:
-        check = table[table["arm"] == "check: API 8 members"][["dataset", "max_abs_diff_to_stored"]]
+        check = table[table["arm"] == "check: stored 8 members"]
+        api8 = table[(table["arm"] == "TabPFN-3.5") & (table["members"] == 8)].set_index("dataset")["error"]
+        check = check.assign(error_api=check["dataset"].map(api8)).rename(columns={"error": "error_stored"})
+        check = check[["dataset", "error_stored", "error_api", "max_abs_diff_to_stored"]]
         check.to_csv(output / "check_api_8_members_vs_stored.csv", index=False)
 
     # 1. Saturation, against 8 members.
@@ -113,6 +119,7 @@ def main() -> None:
 
     # 2. Equal budget: 2k members of TabPFN-3.5 against k members plus a partner.
     time_infer = members.pivot_table(index="dataset", columns="method", values="time_infer_s").reindex(datasets)
+    # Partner cost against the stored 8-member TabPFN-3.5, both timed on the benchmark's GPUs.
     rows = []
     pairs = table[table["arm"] == "TabPFN-3.5 + partner"]
     for (k, partner), group in pairs.groupby(["members", "partner"]):

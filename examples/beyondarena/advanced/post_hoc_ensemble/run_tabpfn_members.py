@@ -3,7 +3,8 @@
 The hosted API charges a flat amount per predict call (10,000 tokens, whatever the table size or the
 number of members) and a key gets 5M tokens a month. So the ensemble size is set directly with
 ``n_estimators``, and only the final model's test predictions are requested: one call per dataset
-and size. The 8-member predictions are the stored TA-TabPFN-3.5 ones.
+and size. The API accepts at most 8 members; 16 members are two 8-member runs with different seeds,
+averaged.
 
 Datasets: split 0 of the BeyondArena datasets with at most 10k training rows and no text columns
 (84 datasets). Commands, in order:
@@ -16,9 +17,9 @@ Datasets: split 0 of the BeyondArena datasets with at most 10k training rows and
     Prices every planned call with the API's free cost estimate and stops when the total exceeds
     ``--budget``.
 ``run``
-    Fits and predicts each dataset at every size in ``SIZES`` (plus 8 members on the first
-    ``N_CHECK_DATASETS`` datasets, a check against the stored predictions) and writes the test
-    predictions into the slim store as ``TA-TabPFN-3.5-API-n<k>``. Restartable; stops at once when
+    Fits and predicts each dataset for every entry of ``CALLS`` (1, 2, 4 and 8 members, and 8
+    members with a second seed) and writes the test predictions into the slim store as
+    ``TA-TabPFN-3.5-API-n<k>`` (``-n8-s1`` for the second seed). Restartable; stops at once when
     the monthly quota is reached.
 
     python -P examples/beyondarena/advanced/post_hoc_ensemble/run_tabpfn_members.py capture \
@@ -44,11 +45,9 @@ from slim_predictions import _labels_agree
 from tabpfn_api_model import MODEL_PATH, call_with_retry
 
 API = "TA-TabPFN-3.5-API"
-#: Ensemble sizes requested from the API; 8 members (the default) are stored. 32 members would cost
-#: about twice the flat rate per call and does not fit in one month's quota.
-SIZES = [1, 2, 4, 16]
-#: Datasets on which 8 members are also requested, as a check against the stored predictions.
-N_CHECK_DATASETS = 10
+#: ``(n_estimators, random_state)`` per call. The API accepts at most 8 members, so 16 members are the
+#: average of two 8-member runs with different seeds (see ``method_name``).
+CALLS = [(1, 0), (2, 0), (4, 0), (8, 0), (8, 1)]
 #: Tokens per predict call, as the API's cost estimate reports them.
 TOKENS_PER_CALL = 10_000
 
@@ -61,10 +60,14 @@ def datasets() -> list[str]:
     return sorted(tasks.loc[keep, "dataset"])
 
 
-def planned_calls(names: list[str]) -> list[tuple[str, int]]:
-    """``(dataset, n_estimators)`` pairs, dataset by dataset so that a short quota leaves whole datasets."""
-    check = set(names[:N_CHECK_DATASETS])
-    return [(d, k) for d in names for k in (sorted([*SIZES, 8]) if d in check else SIZES)]
+def planned_calls(names: list[str]) -> list[tuple[str, int, int]]:
+    """``(dataset, n_estimators, random_state)``, dataset by dataset so that a short quota leaves whole datasets."""
+    return [(d, k, seed) for d in names for k, seed in CALLS]
+
+
+def method_name(n_estimators: int, seed: int) -> str:
+    """``TA-TabPFN-3.5-API-n<k>`` for seed 0, ``-n<k>-s<seed>`` for other seeds."""
+    return f"{API}-n{n_estimators}" + (f"-s{seed}" if seed else "")
 
 
 # -- capture ---------------------------------------------------------------------------------------
@@ -111,7 +114,16 @@ def finish_capture(out: Path, labels_path: Path) -> None:
     if not candidates:
         raise ValueError(f"{out.name}: no predict call of the refit model has the test size {len(y_test)}")
     # The test prediction is the last call of that size (an earlier one would be a throughput probe).
-    candidates[-1].rename(out / "X_test.parquet")
+    # The runner predicts the test rows in a fixed shuffled order (`shuffle_test`, `shuffle_seed=0`) and
+    # restores the order afterwards; restore it here too, so the rows line up with the stored labels.
+    from tabarena.benchmark.exec_models.base import AbstractExecModel
+    from tabarena.benchmark.exec_models.utils import _make_perm
+
+    X_test = pd.read_parquet(candidates[-1])
+    if AbstractExecModel.shuffle_test:
+        _, inv_perm = _make_perm(len(X_test), seed=AbstractExecModel.shuffle_seed)
+        X_test = X_test.iloc[inv_perm].reset_index(drop=True)
+    X_test.to_parquet(out / "X_test.parquet")
     for path in out.glob("X_predict_*.parquet"):
         path.unlink()
 
@@ -119,14 +131,14 @@ def finish_capture(out: Path, labels_path: Path) -> None:
 # -- API -------------------------------------------------------------------------------------------
 
 
-def _client_estimator(problem_type: str, n_estimators: int, categorical: list[int] | None):
+def _client_estimator(problem_type: str, n_estimators: int, categorical: list[int] | None, seed: int = 0):
     from tabpfn_client import TabPFNClassifier, TabPFNRegressor
 
     model_cls = TabPFNRegressor if problem_type == "regression" else TabPFNClassifier
     return model_cls(
         model_path=MODEL_PATH,
         n_estimators=n_estimators,
-        random_state=0,
+        random_state=seed,
         categorical_features_indices=categorical,
         ignore_pretraining_limits=True,
     )
@@ -136,7 +148,7 @@ def estimate(capture_dir: Path, budget: int) -> int:
     from tabpfn_client.cost import estimate_cost
 
     total = 0
-    for dataset, k in planned_calls(datasets()):
+    for dataset, k, _seed in planned_calls(datasets()):
         X_train = pd.read_parquet(capture_dir / dataset / "X_train.parquet")
         X_test = pd.read_parquet(capture_dir / dataset / "X_test.parquet")
         cost = estimate_cost(
@@ -149,7 +161,7 @@ def estimate(capture_dir: Path, budget: int) -> int:
     return total
 
 
-def predict_test(capture_dir: Path, dataset: str, n_estimators: int) -> np.ndarray:
+def predict_test(capture_dir: Path, dataset: str, n_estimators: int, seed: int = 0) -> np.ndarray:
     """Test predictions in the stored format: positive-class probability (binary), one column
     per class in label order (multiclass), or the prediction (regression).
     """
@@ -157,7 +169,7 @@ def predict_test(capture_dir: Path, dataset: str, n_estimators: int) -> np.ndarr
     meta = json.loads((out / "meta.json").read_text())
     X_train, X_test = pd.read_parquet(out / "X_train.parquet"), pd.read_parquet(out / "X_test.parquet")
     y_train = np.load(out / "y_train.npy")
-    model = _client_estimator(meta["problem_type"], n_estimators, meta["categorical_features_indices"])
+    model = _client_estimator(meta["problem_type"], n_estimators, meta["categorical_features_indices"], seed)
     call_with_retry(model.fit, X_train, y_train)
     if meta["problem_type"] == "regression":
         return np.asarray(call_with_retry(model.predict, X_test), dtype=np.float32)
@@ -171,21 +183,22 @@ def predict_test(capture_dir: Path, dataset: str, n_estimators: int) -> np.ndarr
 def run(capture_dir: Path, root: Path) -> None:
     calls = planned_calls(datasets())
     done = 0
-    for dataset, k in calls:
-        path = root / "preds" / f"{API}-n{k}" / dataset / "0.npz"
+    for dataset, k, seed in calls:
+        name = method_name(k, seed)
+        path = root / "preds" / name / dataset / "0.npz"
         if path.exists():
             done += 1
             continue
         start = time.time()
-        test = predict_test(capture_dir, dataset, k)
+        test = predict_test(capture_dir, dataset, k, seed)
         with np.load(root / "labels" / dataset / "0.npz") as labels:
             if len(test) != len(labels["y_test"]):
                 raise ValueError(f"{dataset}: {len(test)} test predictions for {len(labels['y_test'])} labels")
         path.parent.mkdir(parents=True, exist_ok=True)
         # No validation predictions in this design; `val` holds an empty placeholder.
-        np.savez(path, models=np.array([f"{API}-n{k}"]), val=np.zeros((1, 0), np.float32), test=test[None])
+        np.savez(path, models=np.array([name]), val=np.zeros((1, 0), np.float32), test=test[None])
         done += 1
-        print(f"[{done}/{len(calls)}] {dataset} n_estimators={k} ({time.time() - start:.0f}s)", flush=True)
+        print(f"[{done}/{len(calls)}] {dataset} n_estimators={k} seed={seed} ({time.time() - start:.0f}s)", flush=True)
 
 
 def main() -> None:
